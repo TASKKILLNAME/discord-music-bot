@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
+    "test": "node --test",
     "deploy-commands": "node src/deploy-commands.js"
   },
   "engines": {

@@ -4,6 +4,7 @@ const {
   MessageFlags,
 } = require('discord.js');
 const { textToSpeech, splitText, cleanupTTSFiles } = require('../services/ttsService');
+const { getQueueInfo, stop: stopMusic } = require('../services/musicService');
 const fs = require('fs');
 const path = require('path');
 
@@ -78,6 +79,12 @@ module.exports = {
       return interaction.editReply({ content: '❌ Lavalink이 초기화되지 않았습니다.' });
     }
 
+    if (getQueueInfo(interaction.guild.id).playing) {
+      return interaction.editReply({
+        content: '⚠️ 음악이 재생 중일 때는 TTS를 실행할 수 없어요. (음악이 끊기는 것을 방지합니다)',
+      });
+    }
+
     try {
       // TTS 파일 생성
       const chunks = splitText(text, 200);
@@ -114,10 +121,30 @@ module.exports = {
       // 순차 재생
       let fileIndex = 0;
 
+      const onEnd = async (data) => {
+        player.off('end', onEnd);
+        if (data.reason === 'replaced' || data.reason === 'cleanup') {
+          cleanupFiles(audioFiles);
+          return;
+        }
+        try {
+          await playNext();
+        } catch (err) {
+          console.error('TTS 다음 청크 재생 오류:', err);
+          cleanupFiles(audioFiles);
+        }
+      };
+
       const playNext = async () => {
         if (fileIndex >= audioFiles.length) {
           cleanupFiles(audioFiles);
           cleanupTTSFiles();
+          return;
+        }
+
+        // TTS 청크 사이에 음악 재생이 시작됐다면 음악을 덮어쓰지 않고 중단
+        if (getQueueInfo(guildId).playing) {
+          cleanupFiles(audioFiles);
           return;
         }
 
@@ -135,18 +162,19 @@ module.exports = {
           return playNext();
         }
 
+        player.on('end', onEnd);
         await player.playTrack({ track: { encoded: track.encoded } });
       };
 
-      // end 이벤트로 다음 파일 재생
-      const onEnd = async (data) => {
-        if (data.reason === 'replaced' || data.reason === 'cleanup') return;
-        player.off('end', onEnd);
-        await playNext();
-      };
-
-      // 재생 시작 전에 리스너 등록
+      // 재생 시작 전에 음악 재생 여부를 다시 검사 (파일 생성 중 레이스 방지)
       const startPlay = async () => {
+        if (getQueueInfo(guildId).playing) {
+          cleanupFiles(audioFiles);
+          return interaction.editReply({
+            content: '⚠️ TTS 준비 중 음악이 시작되어 TTS 재생을 취소했습니다.',
+          });
+        }
+
         if (fileIndex >= audioFiles.length) {
           cleanupFiles(audioFiles);
           cleanupTTSFiles();
@@ -171,9 +199,11 @@ module.exports = {
 
         player.on('end', onEnd);
         await player.playTrack({ track: { encoded: track.encoded } });
+        return null;
       };
 
-      await startPlay();
+      const aborted = await startPlay();
+      if (aborted) return aborted;
 
       const langNames = { ko: '한국어', en: '영어', ja: '일본어', 'zh-CN': '중국어' };
 
@@ -201,8 +231,11 @@ module.exports = {
     const guildId = interaction.guild.id;
     const player = shoukaku?.players?.get(guildId);
 
-    if (player) {
-      shoukaku.leaveVoiceChannel(guildId);
+    if (player || getQueueInfo(guildId).songs.length > 0) {
+      stopMusic(guildId);
+      if (shoukaku?.connections?.has(guildId)) {
+        await Promise.resolve(shoukaku.leaveVoiceChannel(guildId)).catch(() => {});
+      }
 
       await interaction.reply({
         content: '👋 음성채널에서 나갔습니다.',

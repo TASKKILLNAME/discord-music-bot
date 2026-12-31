@@ -1,12 +1,15 @@
 /**
- * Music Service - Lavalink + Shoukaku 기반
+ * Music Service - Lavalink + Shoukaku v4 기반
  *
- * 기존 yt-dlp + ffmpeg 조합을 Lavalink으로 대체.
- * export 인터페이스는 기존과 동일하게 유지하여 commands/ 파일 수정 불필요.
+ * 동시 재생 요청 레이스 방지, exception/stuck/loadFailed 복구,
+ * 강퇴(4014)·노드 재연결 시 대기열 고착 방지를 포함한다.
  */
 
 // 길드별 대기열 관리
 const queues = new Map();
+
+// 길드별 음성 채널 접속 직렬화용 Promise (동시 /음악 재생 레이스 방지)
+const connectingPromises = new Map();
 
 // Shoukaku 인스턴스 참조 (init에서 설정)
 let shoukaku = null;
@@ -16,6 +19,16 @@ let shoukaku = null;
  */
 function init(shoukakuInstance) {
   shoukaku = shoukakuInstance;
+}
+
+/**
+ * Shoukaku Connection이 실제로 살아있는지 판정 (State.CONNECTED === 1 && channelId 존재)
+ */
+function isConnectionAlive(conn) {
+  if (!conn) return false;
+  if (typeof conn.state === 'number' && conn.state !== 1) return false;
+  if ('channelId' in conn && !conn.channelId) return false;
+  return true;
 }
 
 /**
@@ -38,8 +51,13 @@ function getQueue(guildId) {
     queues.set(guildId, {
       songs: [],
       player: null,
+      voiceChannelId: null,
       textChannel: null,
       playing: false,
+      paused: false,
+      playGeneration: 0,
+      lastExceptionGen: -1,
+      endChain: Promise.resolve(),
       disconnectTimer: null,
     });
   }
@@ -154,29 +172,33 @@ function pickBestTrack(tracks, query) {
 
 /**
  * 현재 곡 재생
+ * @returns {Promise<{ started: boolean, song: object | null }>}
  */
 async function playCurrentSong(guildId) {
   const queue = getQueue(guildId);
 
   if (queue.songs.length === 0) {
     queue.playing = false;
+    queue.paused = false;
     startDisconnectTimer(guildId);
-    return;
+    return { started: false, song: null };
   }
 
   clearDisconnectTimer(guildId);
 
   const song = queue.songs[0];
   queue.playing = true;
+  queue.paused = false;
+  queue.playGeneration += 1;
+  const gen = queue.playGeneration;
 
   try {
     if (!queue.player) {
       throw new Error('Lavalink 플레이어가 없습니다.');
     }
 
-    if (song.encoded) {
-      await queue.player.playTrack({ track: { encoded: song.encoded } });
-    } else {
+    let encoded = song.encoded;
+    if (!encoded) {
       const node = getNode();
       const result = await node.rest.resolve(song.url);
       if (!result || result.loadType === 'empty' || result.loadType === 'error') {
@@ -184,105 +206,240 @@ async function playCurrentSong(guildId) {
       }
       const track = result.loadType === 'track' ? result.data : result.data.tracks?.[0] || result.data[0];
       if (!track) throw new Error('트랙을 찾을 수 없습니다.');
-      await queue.player.playTrack({ track: { encoded: track.encoded } });
+      encoded = track.encoded;
     }
+
+    // 이전 일시정지 상태가 남아 무음으로 멈추는 것을 막기 위해 paused: false 명시
+    await queue.player.playTrack({ track: { encoded }, paused: false });
+    if (queues.get(guildId) !== queue || queue.playGeneration !== gen) {
+      return { started: false, song: null };
+    }
+    return { started: true, song };
   } catch (err) {
     console.error('음악 재생 오류:', err);
+
+    // 정지(stop)되었거나 다른 세대가 이미 덮어썼다면 건드리지 않음
+    if (queues.get(guildId) !== queue || queue.playGeneration !== gen) {
+      return { started: false, song: null };
+    }
 
     queue.songs.shift();
     if (queue.textChannel) {
       queue.textChannel.send(`❌ **${song.title}** 재생에 실패했습니다. 다음 곡으로 넘어갑니다.`).catch(() => {});
     }
-    return playCurrentSong(guildId);
+    if (queue.songs.length > 0) {
+      return playCurrentSong(guildId);
+    }
+    queue.playing = false;
+    queue.paused = false;
+    startDisconnectTimer(guildId);
+    return { started: false, song: null };
   }
 }
 
 /**
  * 음성 채널 연결 + Shoukaku 플레이어 세팅
+ * 동시 호출이 들어오면 진행 중인 접속 Promise를 공유해 첫 번째 연결을 끊어버리는 레이스를 방지한다.
  */
 async function connectAndSetup(guildId, voiceChannel, textChannel, adapterCreator) {
-  const queue = getQueue(guildId);
+  let waited = false;
+  while (connectingPromises.has(guildId)) {
+    waited = true;
+    await connectingPromises.get(guildId).catch(() => {});
+  }
 
-  if (queue.player) {
+  const queue = getQueue(guildId);
+  const existingConn = shoukaku?.connections?.get(guildId);
+  const alive = isConnectionAlive(existingConn);
+
+  const shouldMoveIdleChannel =
+    queue.player &&
+    alive &&
+    !waited &&
+    queue.voiceChannelId &&
+    queue.voiceChannelId !== voiceChannel.id &&
+    !queue.playing &&
+    queue.songs.length === 0;
+
+  // 기존 플레이어가 살아 있고 채널 이동이 필요 없는 경우 바로 재사용
+  if (queue.player && alive && !shouldMoveIdleChannel) {
     queue.textChannel = textChannel;
     return;
   }
 
-  // 기존 stale 연결이 있으면 먼저 정리
-  try {
-    const existing = shoukaku.connections.get(guildId);
-    if (existing) {
-      console.log(`[connectAndSetup] 기존 연결 정리: ${guildId}`);
-      shoukaku.leaveVoiceChannel(guildId);
-      await new Promise((r) => setTimeout(r, 1000));
+  const connectPromise = (async () => {
+    if (shouldMoveIdleChannel) {
+      stop(guildId);
+    } else if (queue.player && !alive) {
+      // 죽은 플레이어 참조 + 잔여 대기열 정리 (고착 방지)
+      queue.player = null;
+      queue.songs = [];
+      queue.playing = false;
+      queue.paused = false;
+      queue.voiceChannelId = null;
     }
-  } catch (e) {
-    console.warn('[connectAndSetup] stale 연결 정리 실패:', e.message);
-  }
 
-  const player = await shoukaku.joinVoiceChannel({
-    guildId: guildId,
-    channelId: voiceChannel.id,
-    shardId: 0,
-    deaf: true,
-  });
+    const targetQueue = getQueue(guildId);
 
-  let endProcessing = false;
-  player.on('end', async (data) => {
-    if (data.reason === 'replaced' || data.reason === 'cleanup') return;
-    if (endProcessing) return;
-    endProcessing = true;
-
+    // 기존 stale 연결(또는 유휴 채널 이동 직후 연결)이 있으면 락 안에서 정리 후 대기
     try {
-      const q = queues.get(guildId);
-      if (!q || q.player !== player) return; // 이미 정리된 큐면 무시
-
-      q.songs.shift();
-      if (q.songs.length > 0) {
-        const nextSong = q.songs[0];
-        if (q.textChannel) {
-          q.textChannel.send(`🎵 **지금 재생:** ${nextSong.title} [${nextSong.duration}]`).catch(() => {});
-        }
-        await playCurrentSong(guildId);
-      } else {
-        q.playing = false;
-        if (q.textChannel) {
-          q.textChannel.send('📭 대기열의 모든 곡을 재생했습니다. 3분 후 자동으로 퇴장합니다.').catch(() => {});
-        }
-        startDisconnectTimer(guildId);
+      const stale = shoukaku.connections.get(guildId);
+      if (stale || shouldMoveIdleChannel) {
+        console.log(`[connectAndSetup] 기존 연결 정리 후 재접속: ${guildId}`);
+        await Promise.resolve(shoukaku.leaveVoiceChannel(guildId)).catch(() => {});
+        await new Promise((r) => setTimeout(r, 800));
       }
-    } finally {
-      endProcessing = false;
+    } catch (e) {
+      console.warn('[connectAndSetup] stale 연결 정리 실패:', e.message);
     }
-  });
 
-  player.on('exception', (error) => {
-    console.error('Lavalink 플레이어 예외:', error);
-  });
+    const player = await shoukaku.joinVoiceChannel({
+      guildId: guildId,
+      channelId: voiceChannel.id,
+      shardId: 0,
+      deaf: true,
+    });
 
-  player.on('closed', (data) => {
-    console.warn('Lavalink 플레이어 연결 끊김:', data);
-    // 4014 = 채널 이동 (moveOnDisconnect가 처리) → 무시
-    if (data.code === 4014) return;
-    const q = queues.get(guildId);
-    // 현재 플레이어와 일치할 때만 정리 (이미 stop()으로 정리된 큐면 무시)
-    if (q && q.player === player) {
-      q.player = null;
-      q.playing = false;
+    // 접속 도중 /음악 정지 등으로 큐가 폐기된 경우 방금 만든 연결을 즉시 정리
+    if (queues.get(guildId) !== targetQueue) {
+      await Promise.resolve(shoukaku.leaveVoiceChannel(guildId)).catch(() => {});
+      throw new Error('접속 중 재생이 정지되었습니다.');
     }
-  });
 
-  queue.player = player;
-  queue.textChannel = textChannel;
+    // 플레이어 이벤트 직렬 처리 (end 이벤트 유실 방지)
+    player.on('end', (data) => {
+      if (data.reason === 'replaced' || data.reason === 'cleanup') return;
+
+      const q = queues.get(guildId);
+      if (!q || q.player !== player || !q.playing) return;
+
+      const finishedGen = q.playGeneration;
+      q.endChain = q.endChain
+        .then(async () => {
+          const cur = queues.get(guildId);
+          if (!cur || cur.player !== player) return;
+          // 이미 다음 트랙 재생이 시작된 세대라면 중복 shift 방지
+          if (cur.playGeneration !== finishedGen) return;
+
+          const endedSong = cur.songs.shift();
+          if (data.reason === 'loadFailed' && cur.lastExceptionGen !== finishedGen && cur.textChannel && endedSong) {
+            cur.textChannel
+              .send(`⚠️ **${endedSong.title}** 오디오 스트림 로드에 실패했습니다. 다음 곡으로 넘어갑니다.`)
+              .catch(() => {});
+          }
+
+          if (cur.songs.length > 0) {
+            const { started, song: playedSong } = await playCurrentSong(guildId);
+            if (started && playedSong && cur.textChannel) {
+              cur.textChannel.send(`🎵 **지금 재생:** ${playedSong.title} [${playedSong.duration}]`).catch(() => {});
+            }
+          } else {
+            cur.playing = false;
+            cur.paused = false;
+            if (cur.textChannel) {
+              cur.textChannel.send('📭 대기열의 모든 곡을 재생했습니다. 3분 후 자동으로 퇴장합니다.').catch(() => {});
+            }
+            startDisconnectTimer(guildId);
+          }
+        })
+        .catch((err) => {
+          console.error('[musicService] end 이벤트 처리 오류:', err);
+        });
+    });
+
+    player.on('exception', (error) => {
+      const reason = error?.exception?.message || error?.message || '알 수 없는 스트림 오류';
+      console.error('Lavalink 플레이어 예외:', reason, error);
+
+      const q = queues.get(guildId);
+      if (!q || q.player !== player) return;
+      q.lastExceptionGen = q.playGeneration;
+
+      const currentSong = q.songs[0];
+      if (q.textChannel && currentSong) {
+        q.textChannel
+          .send(`⚠️ **${currentSong.title}** 재생 중 오류가 발생했습니다: \`${String(reason).slice(0, 120)}\``)
+          .catch(() => {});
+      }
+    });
+
+    player.on('stuck', (data) => {
+      console.warn('Lavalink 트랙 멈춤(stuck) 감지:', data);
+      const q = queues.get(guildId);
+      if (!q || q.player !== player) return;
+
+      const currentSong = q.songs[0];
+      if (q.textChannel && currentSong) {
+        q.textChannel
+          .send(`⚠️ **${currentSong.title}** 오디오 스트림이 멈춰 다음 곡으로 넘어갑니다.`)
+          .catch(() => {});
+      }
+      Promise.resolve(player.stopTrack()).catch(() => {});
+    });
+
+    player.on('closed', (data) => {
+      console.warn('Lavalink 플레이어 연결 끊김:', data);
+      const q = queues.get(guildId);
+      if (!q || q.player !== player) return;
+
+      // 4014는 채널 이동 시에도 잠시 발생할 수 있으므로 1.5초 후 실제 연결 생존 여부 확인
+      if (data.code === 4014) {
+        const timer = setTimeout(() => {
+          const cur = queues.get(guildId);
+          if (!cur || cur.player !== player) return;
+          const activeConn = shoukaku?.connections?.get(guildId);
+          if (!isConnectionAlive(activeConn)) {
+            console.warn(`[closed:4014] 연결이 복구되지 않아 대기열과 연결을 정리합니다: ${guildId}`);
+            stop(guildId);
+          }
+        }, 1500);
+        if (typeof timer.unref === 'function') timer.unref();
+        return;
+      }
+
+      stop(guildId);
+    });
+
+    targetQueue.player = player;
+    targetQueue.voiceChannelId = voiceChannel.id;
+    targetQueue.textChannel = textChannel;
+  })();
+
+  connectingPromises.set(guildId, connectPromise);
+  try {
+    await connectPromise;
+  } finally {
+    if (connectingPromises.get(guildId) === connectPromise) {
+      connectingPromises.delete(guildId);
+    }
+  }
+}
+
+/**
+ * Lavalink 노드 연결 끊김 또는 비-resume 재연결 시 해당 노드의 길드 큐 정리
+ */
+function handleNodeDisconnect(nodeName = null) {
+  for (const [guildId, q] of [...queues.entries()]) {
+    const playerNodeName = q.player?.node?.name;
+    if (nodeName && playerNodeName !== nodeName) continue;
+
+    if (q.textChannel && q.playing) {
+      q.textChannel
+        .send('⚠️ 음악 서버(Lavalink) 연결이 초기화되어 대기열을 정리했습니다. 다시 재생해주세요.')
+        .catch(() => {});
+    }
+    stop(guildId);
+  }
 }
 
 /**
  * 스킵
  */
-function skip(guildId) {
+async function skip(guildId) {
   const queue = getQueue(guildId);
-  if (!queue.player) return false;
-  queue.player.stopTrack();
+  if (!queue.player || !queue.playing) return false;
+  queue.paused = false;
+  await queue.player.stopTrack();
   return true;
 }
 
@@ -295,14 +452,16 @@ function stop(guildId) {
 
   const player = queue.player;
   queue.player = null; // closed 이벤트에서 이 큐를 건드리지 않게 먼저 해제
+  queue.voiceChannelId = null;
   queue.songs = [];
   queue.playing = false;
+  queue.paused = false;
   clearDisconnectTimer(guildId);
   queues.delete(guildId);
 
-  if (player) {
+  if (player || shoukaku?.connections?.has(guildId)) {
     try {
-      if (shoukaku) shoukaku.leaveVoiceChannel(guildId);
+      if (shoukaku) Promise.resolve(shoukaku.leaveVoiceChannel(guildId)).catch(() => {});
     } catch (err) {
       console.error('음성채널 퇴장 오류:', err);
     }
@@ -314,21 +473,25 @@ function stop(guildId) {
 /**
  * 일시정지
  */
-function pause(guildId) {
+async function pause(guildId) {
   const queue = getQueue(guildId);
-  if (!queue.player) return false;
-  queue.player.setPaused(true);
-  return true;
+  if (!queue.player || !queue.playing) return { ok: false, reason: 'not_playing' };
+  if (queue.paused) return { ok: false, reason: 'already_paused' };
+  await queue.player.setPaused(true);
+  queue.paused = true;
+  return { ok: true };
 }
 
 /**
  * 다시재생
  */
-function resume(guildId) {
+async function resume(guildId) {
   const queue = getQueue(guildId);
-  if (!queue.player) return false;
-  queue.player.setPaused(false);
-  return true;
+  if (!queue.player || !queue.playing) return { ok: false, reason: 'not_playing' };
+  if (!queue.paused) return { ok: false, reason: 'not_paused' };
+  await queue.player.setPaused(false);
+  queue.paused = false;
+  return { ok: true };
 }
 
 /**
@@ -350,6 +513,7 @@ function getQueueInfo(guildId) {
   return {
     songs: [...queue.songs],
     playing: queue.playing,
+    paused: queue.paused,
   };
 }
 
@@ -383,22 +547,6 @@ function clearDisconnectTimer(guildId) {
 }
 
 /**
- * 정리
- */
-function cleanup(guildId) {
-  const queue = queues.get(guildId);
-  if (queue) {
-    queue.songs = [];
-    queue.playing = false;
-    clearDisconnectTimer(guildId);
-    try {
-      if (shoukaku) shoukaku.leaveVoiceChannel(guildId);
-    } catch {}
-    queues.delete(guildId);
-  }
-}
-
-/**
  * 초를 MM:SS 또는 HH:MM:SS 형식으로 변환
  */
 function formatDuration(seconds) {
@@ -413,17 +561,26 @@ function formatDuration(seconds) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function resetRuntimeStateForTests() {
+  for (const guildId of queues.keys()) clearDisconnectTimer(guildId);
+  queues.clear();
+  connectingPromises.clear();
+}
+
 module.exports = {
   init,
+  isConnectionAlive,
   getQueue,
   addSong,
   removeSong,
   searchAndGetInfo,
   playCurrentSong,
   connectAndSetup,
+  handleNodeDisconnect,
   skip,
   stop,
   pause,
   resume,
   getQueueInfo,
+  resetRuntimeStateForTests,
 };

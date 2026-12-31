@@ -23,6 +23,8 @@ const lavalinkNodes = [
   },
 ];
 
+const musicService = require('./services/musicService');
+
 const shoukaku = new Shoukaku(new Connectors.DiscordJS(client), lavalinkNodes, {
   moveOnDisconnect: true,
   resume: false,
@@ -31,17 +33,22 @@ const shoukaku = new Shoukaku(new Connectors.DiscordJS(client), lavalinkNodes, {
   voiceConnectionTimeout: 30000,
 });
 
-shoukaku.on('ready', (name) => console.log(`🔗 [Lavalink] ${name} 노드 연결됨`));
+shoukaku.on('ready', (name, lavalinkResume, libraryResume) => {
+  console.log(`🔗 [Lavalink] ${name} 노드 연결됨 (resume: lavalink=${lavalinkResume}, lib=${libraryResume})`);
+  if (!lavalinkResume && !libraryResume) {
+    musicService.handleNodeDisconnect(name);
+  }
+});
 shoukaku.on('error', (name, error) => console.error(`❌ [Lavalink] ${name} 에러:`, error));
 shoukaku.on('close', (name, code, reason) => console.warn(`⚠️ [Lavalink] ${name} 연결 해제: ${code} - ${reason}`));
-shoukaku.on('disconnect', (name, players, moved) => {
-  console.warn(`⚠️ [Lavalink] ${name} 연결 끊김, 플레이어 ${players.size}개 영향`);
+shoukaku.on('disconnect', (name, count) => {
+  console.warn(`⚠️ [Lavalink] ${name} 연결 끊김 (영향받은 플레이어 ${count}개)`);
+  musicService.handleNodeDisconnect(name);
 });
 
 client.shoukaku = shoukaku;
 
 // musicService에 Shoukaku 인스턴스 전달
-const musicService = require('./services/musicService');
 musicService.init(shoukaku);
 
 // ============================================

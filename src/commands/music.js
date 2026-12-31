@@ -123,20 +123,25 @@ module.exports = {
 
       if (position === 1) {
         // 대기열의 첫 번째 곡일 때만 재생 시작
-        await playCurrentSong(guildId);
+        const { started, song: playedSong } = await playCurrentSong(guildId);
+        if (!started || !playedSong) {
+          return interaction.editReply({
+            content: `❌ **${songInfo.title}** 재생을 시작하지 못했습니다. 잠시 후 다시 시도해주세요.`,
+          });
+        }
 
         const embed = new EmbedBuilder()
           .setTitle('🎵 지금 재생')
-          .setDescription(`**[${songInfo.title}](${songInfo.url})**`)
+          .setDescription(`**[${playedSong.title}](${playedSong.url})**`)
           .addFields(
-            { name: '⏱️ 길이', value: songInfo.duration, inline: true },
-            { name: '📺 채널', value: songInfo.channel, inline: true },
+            { name: '⏱️ 길이', value: playedSong.duration, inline: true },
+            { name: '📺 채널', value: playedSong.channel, inline: true },
             { name: '🔊 음성채널', value: voiceChannel.name, inline: true }
           )
           .setColor(0xFF0000);
 
-        if (songInfo.thumbnail) {
-          embed.setThumbnail(songInfo.thumbnail);
+        if (playedSong.thumbnail) {
+          embed.setThumbnail(playedSong.thumbnail);
         }
 
         await interaction.editReply({ embeds: [embed] });
@@ -187,9 +192,15 @@ module.exports = {
     }
 
     const skippedSong = queueInfo.songs[0];
-    skip(guildId);
+    await interaction.deferReply();
+    const ok = await skip(guildId);
+    if (!ok) {
+      return interaction.editReply({
+        content: '❌ 건너뛸 수 있는 재생 중인 곡이 없습니다.',
+      });
+    }
 
-    await interaction.reply({
+    await interaction.editReply({
       content: `⏭️ **${skippedSong?.title || '현재 곡'}**을(를) 건너뛰었습니다.`,
     });
   },
@@ -267,23 +278,42 @@ module.exports = {
   async handlePause(interaction) {
     const guildId = interaction.guild.id;
     const queueInfo = getQueueInfo(guildId);
-
     if (!queueInfo.playing) {
-      return interaction.reply({
-        content: '❌ 현재 재생 중인 곡이 없습니다.',
-        flags: MessageFlags.Ephemeral,
-      });
+      return interaction.reply({ content: '❌ 현재 재생 중인 곡이 없습니다.', flags: MessageFlags.Ephemeral });
+    }
+    if (queueInfo.paused) {
+      return interaction.reply({ content: '⏸️ 이미 일시정지 상태입니다.', flags: MessageFlags.Ephemeral });
     }
 
-    pause(guildId);
-    await interaction.reply({ content: '⏸️ 일시정지되었습니다.' });
+    await interaction.deferReply();
+    const res = await pause(guildId);
+    if (!res.ok) {
+      return interaction.editReply({ content: '❌ 일시정지할 수 있는 재생 상태가 아닙니다.' });
+    }
+
+    await interaction.editReply({ content: '⏸️ 일시정지되었습니다.' });
   },
 
   async handleResume(interaction) {
     const guildId = interaction.guild.id;
+    const queueInfo = getQueueInfo(guildId);
+    if (!queueInfo.playing) {
+      return interaction.reply({ content: '❌ 현재 재생 중인 곡이 없습니다.', flags: MessageFlags.Ephemeral });
+    }
+    if (!queueInfo.paused) {
+      return interaction.reply({
+        content: '▶️ 이미 재생 중입니다. (소리가 안 나면 `/음악 스킵` 또는 `/음악 정지` 후 다시 재생해보세요)',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
 
-    resume(guildId);
-    await interaction.reply({ content: '▶️ 다시 재생합니다.' });
+    await interaction.deferReply();
+    const res = await resume(guildId);
+    if (!res.ok) {
+      return interaction.editReply({ content: '❌ 다시 재생할 수 있는 일시정지 상태가 아닙니다.' });
+    }
+
+    await interaction.editReply({ content: '▶️ 다시 재생합니다.' });
   },
 };
 

@@ -4,7 +4,7 @@ server:
 
 lavalink:
   plugins:
-    - dependency: "dev.lavalink.youtube:youtube-plugin:ff634d161ee4de95102cfcd725554a60bec6e5cf"
+    - dependency: "dev.lavalink.youtube:youtube-plugin:8fb197eb16f4eca260dd51e3e7c4daad7d777b46"
       repository: "https://maven.lavalink.dev/snapshots"
       snapshot: true
   server:
@@ -29,10 +29,14 @@ plugins:
     allowDirectPlaylistIds: true
     clients:
       - MUSIC
-      - WEB
       - ANDROID_VR
+      - WEB
+      - WEBEMBEDDED
+      - TVHTML5_SIMPLY
 
 logging:
+  file:
+    name: ./logs/lavalink.log
   level:
     root: INFO
     lavalink: INFO
