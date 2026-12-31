@@ -52,6 +52,7 @@ function getQueue(guildId) {
       songs: [],
       player: null,
       voiceChannelId: null,
+      voiceChannelName: null,
       textChannel: null,
       playing: false,
       paused: false,
@@ -73,53 +74,107 @@ function addSong(guildId, song) {
   return queue.songs.length;
 }
 
+// 사용자가 특정 버전을 직접 명시했는지 판별하는 키워드
+const EXPLICIT_VERSION_RE = /(가사|lyrics?|lyric|mv|m\/v|뮤비|라이브|live|직캠|fancam|무대|stage|mr|inst|instrumental|노래방|반주|karaoke|cover|커버|remix|리믹스|playlist|플레이리스트|모음|1시간|1\s*hour|audio|오디오)/i;
+const PLAYLIST_INTENT_RE = /(playlist|플레이리스트|모음|1시간|1\s*hour|메들리|medley|연속재생)/i;
+const LIVE_INTENT_RE = /(라이브|live|무대|직캠|fancam|stage|콘서트|concert|앵콜|encore|킬링보이스|잇츠라이브|tvpp)/i;
+const MR_INTENT_RE = /(mr|inst|instrumental|노래방|반주|karaoke)/i;
+const COVER_INTENT_RE = /(cover|커버|remix|리믹스|nightcore|sped\s*up|slowed|8d)/i;
+
+const LYRICS_AUDIO_RE = /(가사|lyrics?|lyric\s*video|official\s*audio|\baudio\b|음원)/i;
+const OFFICIAL_MV_RE = /(official\s*m\/?v|official\s*music\s*video|\bm\/v\b)/i;
+const STAGE_LIVE_RE = /(tvpp|라이브|\blive\b|무대|직캠|fancam|\bstage\b|앵콜|encore|인기가요|뮤직뱅크|음악중심|엠카운트다운|m\s*countdown|show!\s*music\s*core|kbs\s*kpop|mbc\s*kpop|mbckpop|sbs\s*kpop|스브스케이팝|킬링보이스|잇츠라이브|it'?s\s*live|콘서트|concert|\s@\s)/i;
+const MR_KARAOKE_RE = /(\bmr\b|\binst\.?\b|instrumental|karaoke|노래방|반주)/i;
+const COVER_REMIX_RE = /(cover|커버|remix|리믹스|nightcore|sped\s*up|slowed|\b8d\b|1시간|1\s*hour|\bloop\b)/i;
+
+function formatChannelSuffix(queue) {
+  return queue?.voiceChannelName ? ` · 🔊 ${queue.voiceChannelName}` : '';
+}
+
 /**
  * YouTube 검색 또는 URL에서 곡 정보 추출
+ * - URL은 직접 로드
+ * - 일반 검색어는 가사/음원 버전을 우선 검색하고, 방송 무대/라이브/직캠/MR 영상은 감점
  */
 async function searchAndGetInfo(query) {
   const node = getNode();
+  const trimmed = String(query || '').trim();
+  if (!trimmed) return null;
 
   const urlPattern = /^(https?:\/\/)?(www\.)?(youtube\.com|youtu\.be)\//;
-  let searchQuery;
-
-  if (urlPattern.test(query)) {
+  if (urlPattern.test(trimmed)) {
+    let searchQuery;
     try {
-      const urlObj = new URL(query.startsWith('http') ? query : `https://${query}`);
+      const urlObj = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
       urlObj.searchParams.delete('list');
       urlObj.searchParams.delete('start_radio');
       urlObj.searchParams.delete('index');
       searchQuery = urlObj.toString();
     } catch {
-      searchQuery = query;
+      searchQuery = trimmed;
     }
-  } else {
-    searchQuery = `ytsearch:${query}`;
+
+    const result = await node.rest.resolve(searchQuery);
+    const track = extractTrackFromResolve(result, trimmed);
+    return track ? formatTrackInfo(track) : null;
   }
 
-  const result = await node.rest.resolve(searchQuery);
+  const hasExplicitVersion = EXPLICIT_VERSION_RE.test(trimmed);
 
+  // 특정 버전(라이브/직캠/플레이리스트 등)을 직접 쓰지 않았다면 가사 버전 우선 검색
+  if (!hasExplicitVersion) {
+    const lyricsResult = await node.rest.resolve(`ytsearch:${trimmed} 가사`);
+    const lyricsTracks = lyricsResult?.loadType === 'search' ? lyricsResult.data || [] : [];
+
+    // 가사 검색 결과에 적절한 음원/가사 후보가 있으면 우선 사용, 부족하면 원본 검색과 합산 비교
+    const lyricsBest = lyricsTracks.length ? pickBestTrack(lyricsTracks, trimmed) : null;
+    const lyricsBestScore = lyricsBest ? scoreTrack(lyricsBest, trimmed) : -Infinity;
+
+    if (lyricsBest && lyricsBestScore >= 75) {
+      return formatTrackInfo(lyricsBest);
+    }
+
+    const rawResult = await node.rest.resolve(`ytsearch:${trimmed}`);
+    const rawTracks = rawResult?.loadType === 'search' ? rawResult.data || [] : [];
+    const merged = dedupeTracks([...lyricsTracks, ...rawTracks]);
+    if (!merged.length) return null;
+    return formatTrackInfo(pickBestTrack(merged, trimmed));
+  }
+
+  const result = await node.rest.resolve(`ytsearch:${trimmed}`);
+  const track = extractTrackFromResolve(result, trimmed);
+  return track ? formatTrackInfo(track) : null;
+}
+
+function dedupeTracks(tracks) {
+  const seen = new Set();
+  const out = [];
+  for (const t of tracks) {
+    const key = t?.info?.identifier || t?.info?.uri || t?.encoded;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(t);
+  }
+  return out;
+}
+
+function extractTrackFromResolve(result, query) {
   if (!result || result.loadType === 'empty' || result.loadType === 'error') {
     return null;
   }
-
-  let track;
-
   switch (result.loadType) {
     case 'track':
-      track = result.data;
-      break;
+      return result.data;
     case 'search':
-      if (!result.data.length) return null;
-      track = pickBestTrack(result.data, query);
-      break;
+      return result.data?.length ? pickBestTrack(result.data, query) : null;
     case 'playlist':
-      if (!result.data.tracks.length) return null;
-      track = result.data.tracks[0];
-      break;
+      return result.data?.tracks?.length ? result.data.tracks[0] : null;
     default:
       return null;
   }
+}
 
+function formatTrackInfo(track) {
   return {
     title: track.info.title,
     url: track.info.uri,
@@ -132,42 +187,86 @@ async function searchAndGetInfo(query) {
 }
 
 /**
- * 검색 결과에서 최적 트랙 선택
+ * 개별 트랙의 적합도 점수를 계산한다.
+ * 가사/음원 버전 가산점 + 사용자가 원하지 않은 무대/라이브/직캠/MR/커버 감점.
  */
-function pickBestTrack(tracks, query) {
-  if (!query || tracks.length <= 1) return tracks[0];
+function scoreTrack(track, query) {
+  const rawQuery = String(query || '');
+  const title = String(track?.info?.title || '');
+  const author = String(track?.info?.author || '');
+  const combined = `${title} ${author}`;
+  const lengthMs = Number(track?.info?.length || 0);
 
-  const q = query.toLowerCase().replace(/[^\w\s가-힣]/g, '');
-  const qWords = q.split(/\s+/).filter((w) => w.length > 1);
+  const wantsPlaylist = PLAYLIST_INTENT_RE.test(rawQuery);
+  const wantsLive = LIVE_INTENT_RE.test(rawQuery);
+  const wantsMr = MR_INTENT_RE.test(rawQuery);
+  const wantsCover = COVER_INTENT_RE.test(rawQuery);
 
-  if (qWords.length === 0) return tracks[0];
+  let score = 0;
 
-  const valid = tracks.filter((t) => !t.info.isStream && t.info.length > 0 && t.info.length <= 3600000);
-  const candidates = valid.length > 0 ? valid : tracks;
+  // 1) 검색어 단어 일치율 (0 ~ 100점)
+  const qNorm = rawQuery.toLowerCase().replace(/[^\w\s가-힣]/g, '');
+  const qWords = qNorm.split(/\s+/).filter((w) => w.length > 1);
+  if (qWords.length > 0) {
+    const targetNorm = combined.toLowerCase().replace(/[^\w\s가-힣]/g, '');
+    const matched = qWords.filter((w) => targetNorm.includes(w)).length;
+    score += (matched / qWords.length) * 100;
+  }
 
-  let bestIdx = 0;
-  let bestScore = 0;
-
-  candidates.forEach((t, i) => {
-    const title = (t.info.title || '').toLowerCase().replace(/[^\w\s가-힣]/g, '');
-    const matchedWords = qWords.filter((w) => title.includes(w));
-    const score = matchedWords.length / qWords.length;
-    if (score > bestScore) {
-      bestScore = score;
-      bestIdx = i;
-    }
-  });
-
-  if (bestScore > 0.5 && bestIdx !== 0) {
-    const firstTitle = (candidates[0].info.title || '').toLowerCase().replace(/[^\w\s가-힣]/g, '');
-    const firstWords = qWords.filter((w) => firstTitle.includes(w));
-    const firstScore = firstWords.length / qWords.length;
-    if (bestScore > firstScore) {
-      return candidates[bestIdx];
+  // 2) 가사/공식 음원 우선 가산점
+  if (!wantsLive && !wantsMr && !wantsCover) {
+    if (LYRICS_AUDIO_RE.test(title) || /\-\s*topic$/i.test(author.trim())) {
+      score += 25;
+    } else if (OFFICIAL_MV_RE.test(title)) {
+      score += 10;
     }
   }
 
-  return candidates[0];
+  // 3) 원치 않는 방송 무대 / 라이브 / 직캠 / MR / 커버 감점
+  if (!wantsLive && STAGE_LIVE_RE.test(combined)) {
+    score -= 45;
+  }
+  if (!wantsMr && MR_KARAOKE_RE.test(title)) {
+    score -= 50;
+  }
+  if (!wantsCover && !wantsPlaylist && COVER_REMIX_RE.test(title)) {
+    score -= 35;
+  }
+
+  // 4) 일반 단일 곡 검색에서 10분 초과 장시간 영상 감점
+  if (!wantsPlaylist && lengthMs > 10 * 60 * 1000) {
+    score -= 30;
+  }
+
+  return score;
+}
+
+/**
+ * 검색 결과에서 최적 트랙 선택
+ */
+function pickBestTrack(tracks, query) {
+  if (!tracks || tracks.length === 0) return null;
+  if (!query || tracks.length === 1) return tracks[0];
+
+  const wantsPlaylist = PLAYLIST_INTENT_RE.test(String(query || ''));
+  const maxLenMs = wantsPlaylist ? 4 * 3600 * 1000 : 3600 * 1000;
+
+  const valid = tracks.filter((t) => !t.info?.isStream && t.info?.length > 0 && t.info.length <= maxLenMs);
+  const candidates = valid.length > 0 ? valid : tracks;
+
+  let best = candidates[0];
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < candidates.length; i++) {
+    // 동점일 때 유튜브 상단 결과(앞 인덱스)에 미세 우선권
+    const s = scoreTrack(candidates[i], query) - i * 0.5;
+    if (s > bestScore) {
+      bestScore = s;
+      best = candidates[i];
+    }
+  }
+
+  return best;
 }
 
 /**
@@ -277,6 +376,7 @@ async function connectAndSetup(guildId, voiceChannel, textChannel, adapterCreato
       queue.playing = false;
       queue.paused = false;
       queue.voiceChannelId = null;
+      queue.voiceChannelName = null;
     }
 
     const targetQueue = getQueue(guildId);
@@ -331,13 +431,17 @@ async function connectAndSetup(guildId, voiceChannel, textChannel, adapterCreato
           if (cur.songs.length > 0) {
             const { started, song: playedSong } = await playCurrentSong(guildId);
             if (started && playedSong && cur.textChannel) {
-              cur.textChannel.send(`🎵 **지금 재생:** ${playedSong.title} [${playedSong.duration}]`).catch(() => {});
+              cur.textChannel
+                .send(`🎵 **지금 재생:** ${playedSong.title} [${playedSong.duration}]${formatChannelSuffix(cur)}`)
+                .catch(() => {});
             }
           } else {
             cur.playing = false;
             cur.paused = false;
             if (cur.textChannel) {
-              cur.textChannel.send('📭 대기열의 모든 곡을 재생했습니다. 3분 후 자동으로 퇴장합니다.').catch(() => {});
+              cur.textChannel
+                .send(`📭 대기열의 모든 곡을 재생했습니다. 3분 후 자동으로 퇴장합니다.${formatChannelSuffix(cur)}`)
+                .catch(() => {});
             }
             startDisconnectTimer(guildId);
           }
@@ -402,6 +506,7 @@ async function connectAndSetup(guildId, voiceChannel, textChannel, adapterCreato
 
     targetQueue.player = player;
     targetQueue.voiceChannelId = voiceChannel.id;
+    targetQueue.voiceChannelName = voiceChannel.name || null;
     targetQueue.textChannel = textChannel;
   })();
 
@@ -453,6 +558,7 @@ function stop(guildId) {
   const player = queue.player;
   queue.player = null; // closed 이벤트에서 이 큐를 건드리지 않게 먼저 해제
   queue.voiceChannelId = null;
+  queue.voiceChannelName = null;
   queue.songs = [];
   queue.playing = false;
   queue.paused = false;
@@ -528,7 +634,9 @@ function startDisconnectTimer(guildId) {
     const q = queues.get(guildId);
     if (q && !q.playing && q.songs.length === 0) {
       if (q.textChannel) {
-        q.textChannel.send('👋 3분간 재생이 없어 음성채널에서 퇴장합니다.').catch(() => {});
+        q.textChannel
+          .send(`👋 3분간 재생이 없어 음성채널에서 퇴장합니다.${formatChannelSuffix(q)}`)
+          .catch(() => {});
       }
       stop(guildId);
     }
@@ -574,6 +682,8 @@ module.exports = {
   addSong,
   removeSong,
   searchAndGetInfo,
+  pickBestTrack,
+  scoreTrack,
   playCurrentSong,
   connectAndSetup,
   handleNodeDisconnect,

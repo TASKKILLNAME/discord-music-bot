@@ -252,3 +252,80 @@ test('유휴 상태 채널 이동 중 동시 요청이 들어와도 락 안에�
   assert.equal(musicService.getQueue('g-move').voiceChannelId, 'vc2');
   assert.equal(shoukaku.joinCount, 2, '초기 vc1 1회 + 이동 vc2 1회만 호출');
 });
+
+test('검색 우선순위: 기본 검색은 가사/음원 버전을 우선하고 TVPP·무대·라이브·MR 영상을 피한다', async () => {
+  const mkTrack = (id, title, author, lengthSec = 210) => ({
+    encoded: `enc-${id}`,
+    info: {
+      identifier: id,
+      title,
+      author,
+      uri: `https://www.youtube.com/watch?v=${id}`,
+      length: lengthSec * 1000,
+      isStream: false,
+      artworkUrl: null,
+    },
+  });
+
+  // 1) 무대 영상이 상단에 있어도 가사/음원 버전을 선택
+  const tracks1 = [
+    mkTrack('tvpp1', '【TVPP】INFINITE - Mirotic, 인피니트 - 칼군무의 정석! ‘미로틱’ @ Flowers', 'MBCentertainment'),
+    mkTrack('mr1', '인피니트 미로 MR 반주 노래방', 'TJ Karaoke'),
+    mkTrack('lyr1', '투하트 (인피니트 우현) - 미로 [가사/Lyrics]', '가사채널'),
+  ];
+  assert.equal(musicService.pickBestTrack(tracks1, '인피니트 미로').info.identifier, 'lyr1');
+
+  // 2) 사용자가 직접 "라이브"를 검색하면 무대/라이브 영상을 정상 허용
+  const tracks2 = [
+    mkTrack('live1', '인피니트 내꺼하자 인기가요 라이브 무대', 'SBS KPOP'),
+    mkTrack('lyr2', '인피니트 내꺼하자 [가사/Lyrics]', '가사채널'),
+  ];
+  assert.equal(musicService.pickBestTrack(tracks2, '인피니트 내꺼하자 라이브').info.identifier, 'live1');
+
+  // 3) searchAndGetInfo: 일반 검색 시 '가사' 쿼리를 먼저 시도하고 부족하면 원본 쿼리 폴백 병합
+  musicService.resetRuntimeStateForTests();
+  const queries = [];
+  const shoukaku = makeFakeShoukaku();
+  shoukaku.nodes.set('home', {
+    state: 1,
+    rest: {
+      resolve: async (q) => {
+        queries.push(q);
+        if (q.endsWith(' 가사')) {
+          return {
+            loadType: 'search',
+            data: [mkTrack('tvpp2', '【TVPP】무대 라이브 @ Show', 'MBCkpop')],
+          };
+        }
+        return {
+          loadType: 'search',
+          data: [mkTrack('topic1', '미로 (Maze)', 'Toheart - Topic')],
+        };
+      },
+    },
+  });
+  musicService.init(shoukaku);
+
+  const picked = await musicService.searchAndGetInfo('투하트 미로');
+  assert.deepEqual(queries, ['ytsearch:투하트 미로 가사', 'ytsearch:투하트 미로']);
+  assert.equal(picked.title, '미로 (Maze)');
+});
+
+test('재생/종료 알림 메시지에 음성 채널명이 함께 표시된다', async () => {
+  musicService.resetRuntimeStateForTests();
+  const shoukaku = makeFakeShoukaku({ joinDelayMs: 10 });
+  musicService.init(shoukaku);
+
+  const sent = [];
+  const textChannel = { send: async (m) => { sent.push(m); } };
+  await musicService.connectAndSetup('g-chname', { id: 'vc1', name: '일어나라 송승환' }, textChannel);
+  musicService.addSong('g-chname', { title: '곡1', url: 'https://yt/1', duration: '3:00', encoded: 'e1' });
+  await musicService.playCurrentSong('g-chname');
+
+  const q = musicService.getQueue('g-chname');
+  q.player.emit('end', { reason: 'finished' });
+  await q.endChain;
+
+  assert.ok(sent.some((m) => m.includes('· 🔊 일어나라 송승환')), '채널명이 종료 메시지에 포함됨');
+  musicService.resetRuntimeStateForTests();
+});
